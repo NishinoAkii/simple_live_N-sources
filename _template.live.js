@@ -95,6 +95,8 @@ class ExampleLive extends LiveSource {
 
   // 可选（App.features 含 "login"，旧版 App 忽略）：网页登录。App 打开 url 让用户登录，出现 cookieNames 里的
   // Cookie 后把 cookieUrl 下的全部 Cookie 写进本源的 Cookie 罐（也可以手动粘贴）；退出登录时删掉这些 Cookie。
+  // 之后的请求都带这些 Cookie；标了 play: true 的请求在用户关了“播放时使用登录账号”时不带，改用只在内存里的
+  // 游客 Cookie 罐（见 qualities；没登录时开关不改变请求）。
   login = {
     url: "https://live.example.com/login",
     cookieUrl: "https://live.example.com/",
@@ -117,7 +119,10 @@ class ExampleLive extends LiveSource {
   // - 只能从有签名的订阅安装；安装、更新时 App 告诉用户替换了什么，要用户确认
   // - 内置的直播间只给公开字段（room.builtIn 为 true），没有 data、danmakuData
   // - 不能写 login、account()；替换 qualities 时也要替换 playUrls；links 不用写
-  // - useAccount = true：App 在发往白名单主机（如 api.live.bilibili.com）的 https 请求上代为加登录信息，脚本读不到
+  // - useAccount = true：App 在发往白名单主机（如 api.live.bilibili.com）的 https 请求上代为加登录信息，脚本读不到；
+  //   用户关了“播放时使用登录账号”时，标了 play: true 的请求不加（只替换 qualities、playUrls、avPlayerUrls 的
+  //   修正全部请求都不加）。App.accountLoggedIn 为 true 表示用户登录了被替换的平台：开关关着时提示说开关，
+  //   不让已登录的用户去登录
   //
   //   overrides = "bilibili";   // bilibili、douyu、huya、douyin、twitch、kick、youtube
   //   useAccount = true;        // 可选
@@ -238,8 +243,13 @@ class ExampleLive extends LiveSource {
   }
 
   /**
-   * 清晰度：[{ name, data, sort? }]，data 为任意 JSON，原样传回 playUrls。
-   * 第一个是默认清晰度。这里直接从 room.data 里取，不发请求。
+   * 清晰度：[{ name, data, sort?, audioOnly? }]，name 必填（显示给用户），data 为任意 JSON，原样传回 playUrls。
+   * 按画质从高到低排列：App 设置为“最高”时取第一个，“最低”取最后一个有画面的，“中”（默认）取中间一个。
+   * 线路、CDN 不要列成清晰度：同一档的几个地址放进 playUrls 的 urls。
+   * 可选（App.features 含 "audioOnly"）：只有声音的一档写 audioOnly: true，放在最后，App 自动选的时候跳过它。
+   * 这里直接从 room.data 里取，不发请求。要请求平台时标上 play: true（App.features 含 "playLogin"）：
+   * 用户关了“播放时使用登录账号”时 App 按游客发，不带本源的登录 Cookie，例如
+   *   const res = await Http.get(API + "/room/streams", { query: { room_id: room.roomId }, play: true });
    */
   async qualities(room) {
     const streams = (room.data && room.data.streams) || [];
@@ -248,7 +258,13 @@ class ExampleLive extends LiveSource {
 
   /**
    * 播放地址：{ urls: [主线路, 备用线路…], headers: { 播放器请求头 } }。
-   * App 用 mpv 播放，FLV、HLS 都可以。
+   * App 用 mpv 播放，FLV、HLS 都可以。取地址的请求同样标 play: true。
+   * 可选（App.features 含 "servedQuality"）：平台没给请求的那一档（没登录、没有权限）而给了别的时，
+   * 加上 servedQuality: "实际那一档的 name"、servedNote: "原因"，App 改正显示的清晰度并提示一次。
+   * 帐号登录着而 App.playLogin 为 false（用户关了“播放时使用登录账号”）时，提示和报错要说开关关着，
+   * 不要让用户去登录：servedNote 写 "已关闭「播放时使用登录账号」，按游客播放"。
+   * 登录着：有 login 的源看 Http.getCookies(login.cookieUrl) 里有没有 cookieNames；修正看 App.accountLoggedIn。
+   * 按开关决定请求参数、日志、缓存时，每次请求前读一次 App.playLogin：关着标 guest: true，开着标 play: true。
    */
   async playUrls(room, quality) {
     // 可选（App.features 含 "hlsFix"）：平台的 HLS 列表有错时加 hlsFix，App 经本机中转修正，
@@ -284,6 +300,8 @@ class ExampleLive extends LiveSource {
    * iOS 系统画中画（AVPlayer）用的地址。AVPlayer 只能播 HLS（m3u8）和 MP4，不能播 FLV：
    * 平台平时给 FLV 时，在这里另取同一直播间的 HLS 地址。没有可用地址时返回 null，
    * App 改用 mpv 画中画。不写这个方法等同于一直返回 null。
+   * 修正（overrides）里不写时：内置的清晰度照常用内置的 avPlayerUrls；替换了 qualities 时，
+   * 脚本的清晰度没有系统画中画的地址（App 用 mpv 画中画）。
    */
   async avPlayerUrls(room, quality) {
     const url = String(quality.data.url || "");

@@ -13,8 +13,13 @@
  * 1.1.0 之前带了 Referer、用的是播放器默认 UA，浏览器能播而 App 一直重连。
  *
  * 国内线路（play.sportsteam368.com）：选中时读网页里的 encodedStr，按网页播放器的 XXTEA 格式解出 {ts, url}，
- * 不执行网页脚本；被 Cloudflare 拦截、过期、格式变了时分别报错。App 出错后会马上重连、换线，
- * 每次都重新请求这个网页容易被限流（403），所以解出的地址和失败结果都只记 1 分钟。
+ * 不执行网页脚本；被 Cloudflare 拦截、过期、格式变了时分别报错。每条线路只有一个地址，App 出错后
+ * 重连的是同一条线路（不会自己换到别的线路），每次都重新请求这个网页容易被限流（403），
+ * 所以解出的地址和失败结果都只记 1 分钟。
+ *
+ * 同一个直连地址网站常列很多遍（线路T1 十几次，只有 token 的过期时间不同）：按播放器网站 + 地址
+ * 主机、路径和参数（签名、过期时间这类参数除外）合并，留过期最晚的 token。线路A1、原声直播1 等单一子列表的 master
+ * 和“腾讯超清N”可能是同一路流，要读列表才知道，不合并。
  *
  * 比赛结束后网站还会挂着“直播中”好一阵（线路已经 404），App 就一直重连：按开赛时间推算，
  * 超过这个项目一场比赛的正常时长就当已结束。体育电视台（客队写“电视直播”）一直算在播。
@@ -177,7 +182,7 @@ async function base(skip) {
       if (tried.has(host)) continue;
       tried.add(host);
       if (!domainAllowed(host)) {
-        log("地址发布页上有新网址 " + host + "，不在这个直播源的域名列表里，更新直播源后才能用");
+        log("地址发布页上有新网址 " + host + "，不在这个直播源的域名列表里，更新直播源后可用");
         continue;
       }
       const found = await homeOf(host);
@@ -398,6 +403,36 @@ function playableLine(link) {
   return { url: inner, origin: originOf(page) };
 }
 
+// 签名、过期时间之类的参数（小写）：同一路流每次给的不同，去重时不算
+const TOKEN_PARAMS = ["txsecret", "txtime", "wssecret", "wstime", "auth_key", "expires", "expire", "sign", "token", "t"];
+
+/** 直连线路去重用的键：播放器网站 + 地址的主机、路径和参数（去掉签名、过期时间） */
+function lineKey(line) {
+  if (line.playerUrl) return "player " + line.playerUrl;
+  const m = String(line.url || "").match(/^(https?):\/\/([^/?#]+)([^?#]*)(?:\?([^#]*))?/i);
+  if (!m) return "url " + line.url;
+  const rest = (m[4] || "").split("&").filter((part) => {
+    if (!part) return false;
+    const i = part.indexOf("=");
+    const name = safeDecode((i < 0 ? part : part.slice(0, i)).replace(/\+/g, " "));
+    return !TOKEN_PARAMS.includes(name.toLowerCase());
+  }).sort().join("&");
+  return line.origin + " " + m[1].toLowerCase() + "://" + m[2].toLowerCase() + m[3] + (rest ? "?" + rest : "");
+}
+
+/** token 的过期时间（秒），认不出时为 0：txTime / wsTime 是十六进制，expires / expire 是十进制 */
+function lineExpiry(url) {
+  for (const name of ["txTime", "wsTime"]) {
+    const v = queryParam(url, name);
+    if (v && /^[0-9a-f]{1,12}$/i.test(v)) return parseInt(v, 16);
+  }
+  for (const name of ["expires", "expire"]) {
+    const v = queryParam(url, name);
+    if (v && /^\d{1,12}$/.test(v)) return Number(v);
+  }
+  return 0;
+}
+
 function isHls(url) {
   return /\.m3u8(\?|#|$)/i.test(String(url || ""));
 }
@@ -517,7 +552,7 @@ function playbackResult(line) {
 class Zhibo88Live extends LiveSource {
   key = "zhibo88";
   name = "88直播";
-  version = "1.3.0";
+  version = "1.3.2";
   url = "https://gist.githubusercontent.com/NishinoAkii/7ef617aacd2b81be3a337db6ae33cdaa/raw/zhibo88.live.js"
   apiVersion = 1;
   icon = "https://www.88zhibo.me/storage/images/6842643ea6465438fefc3e8c8ff84ee5.ico";
@@ -622,21 +657,32 @@ class Zhibo88Live extends LiveSource {
     }
     const links = Array.isArray(data.links) ? data.links : [];
     const seen = new Map();
+    const byKey = new Map();
     const direct = [];
     const domestic = [];
     for (const link of links) {
       const line = playableLine(link);
       if (!line) continue;
+      // 同一地址只留一条（位置和名字用第一次出现的），token 换成过期最晚的
+      const key = lineKey(line);
+      const dup = byKey.get(key);
+      if (dup) {
+        if (line.url && lineExpiry(line.url) > lineExpiry(dup.data.url)) dup.data = line;
+        continue;
+      }
       let name = String(link.name || "线路").trim() || "线路";
       const n = (seen.get(name) || 0) + 1;
       seen.set(name, n);
       if (n > 1) name += "（" + n + "）";
-      (line.playerUrl ? domestic : direct).push({ name, data: line });
+      const entry = { name, data: line };
+      byKey.set(key, entry);
+      (line.playerUrl ? domestic : direct).push(entry);
     }
-    // App 默认放第一条：直连线路排前面，国内线路要多请求一次、还可能被拦，放后面
+    // 这是线路列表，不分画质高低。App 按画质设置取第一条（最高）、中间一条（中，默认）或
+    // 最后一条（最低）。直连线路排前面，国内线路要多请求一次、还可能被拦，放后面
     const result = [...direct, ...domestic];
     if (!result.length) {
-      if (!links.length) throw new Error(room.live ? "这场比赛暂时没有线路，稍后再试" : "比赛还没开始，开赛前后才有线路");
+      if (!links.length) throw new Error(room.live ? "这场比赛暂时没有线路，稍后再试" : "比赛还没开始，线路将在开赛前后提供");
       throw new Error("这场比赛的线路仅跳转其他网站或使用尚未支持的播放器，请打开比赛网页查看");
     }
     return result;

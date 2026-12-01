@@ -24,6 +24,7 @@
  *       headers、responseType（"text" / "json" / "bytes"）、timeout（毫秒）。
  *       非 2xx 响应不抛出错误，需自行检查 status。只能访问 domains 中的域名。
  *       每个源有独立的 Cookie，响应中的 Set-Cookie 自动保存，后续请求自动携带。
+ *       有登录的源另有 play、guest 两个标记，见文末“网页登录”。
  *   Http.getCookies(url) / Http.setCookies(url, "a=1; b=2")   读写本源的 Cookie。
  *   Storage.get(key) / Storage.set(key, value) / Storage.remove(key)   持久保存 JSON 数据。
  *   Settings.get(key)       读取用户在 App 中修改的设置项（需声明 settings）。
@@ -35,6 +36,7 @@
  *   log(...) / console.log  写入 App 日志。
  *   setTimeout、setInterval、TextEncoder、TextDecoder、atob、btoa 等常用浏览器接口。
  *   App.version、App.platform、App.features（App 支持的可选功能列表，旧版 App 没有此字段）。
+ *   App.playLogin           “播放时使用登录账号”关闭时为 false（旧版 App 没有此字段）。
  *
  * 错误处理：抛出 new Error("中文说明")，message 会作为提示显示给用户。
  */
@@ -195,8 +197,12 @@ class SampleLive extends LiveSource {
   }
 
   /**
-   * 清晰度列表，第一项为默认清晰度。
+   * 清晰度列表，按画质从高到低排列。默认清晰度为“最高”时 App 选第一项，“最低”选最后一项有画面的，
+   * “中等”选中间一项。
    * 返回：[{ name: "原画", data: 任意数据 }]，data 原样传给 playUrls。
+   * 同一档的多条线路（CDN）放在 playUrls 返回的 urls 中，不要列为多个清晰度。
+   * 只有声音的一档加 audioOnly: true 并放在最后，App 自动选择清晰度时跳过它
+   * （App.features 包含 "audioOnly" 时可用）。
    * 数据来源：通常在直播间详情中，或与播放地址在同一个接口里。
    */
   async qualities(room) {
@@ -206,6 +212,8 @@ class SampleLive extends LiveSource {
   /**
    * 播放地址。
    * 返回：{ urls: [地址, 备用地址...], headers: { 播放时的请求头 } }。
+   * 平台实际提供的一档与所选不同时（如需要登录），另返回 servedQuality（实际一档的 name）和
+   * servedNote（原因），App 据此更正显示的清晰度并提示一次（App.features 包含 "servedQuality" 时可用）。
    * 数据来源：在“网络”面板中筛选 m3u8 或 flv（或切换到“媒体”），找到视频请求后，
    * 向前查找返回该地址的接口。地址含有效期参数（如 expires、token）时，应在此处重新请求，
    * 不要使用 room() 时取得的旧地址。播放所需的 Referer、User-Agent 写在 headers 中。
@@ -275,6 +283,10 @@ class SampleLive extends LiveSource {
   // 网页登录：登录后，本源的请求携带该站点的 Cookie。
   //   login = { url: WEB + "/login", cookieUrl: WEB + "/", cookieNames: ["token"], tip: "说明文字" }
   //   async account() { return { loggedIn: true, userName: "…" } }
+  // 有登录的源，获取清晰度和播放地址的请求加 play: true，例如
+  //   await Http.get(API + "/live/play", { query: { room_id: room.roomId }, play: true })
+  // 用户关闭 App 的“播放时使用登录账号”后，这些请求按游客身份发出；加 guest: true 的请求始终按游客身份发出，
+  // 可用于登录被拒绝后重试。App.playLogin === false 时提示应说明该开关已关闭，不要要求已登录的用户登录。
   //
   // 设置项：显示在 App 的直播源详情页，脚本用 Settings.get(key) 读取。
   //   settings = [{ key: "hd", type: "switch", label: "默认高清", default: true }]

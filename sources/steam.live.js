@@ -4,7 +4,8 @@
  * 房间号 = 主播的 SteamID64（17 位，7656119…；https://steamcommunity.com/broadcast/watch/<id>）。
  * 也接受个人资料的自定义网址（/id/<名字>）、好友代码（8～10 位数字）和游戏的 AppID（1～7 位：打开这个
  * 游戏当前最热的直播，商店页“正在直播：观看开发者进行游戏”的那个优先）；详情里的 roomId 都换成 SteamID64。
- * 看直播、读聊天只用游客身份。
+ * 看直播、读聊天不需要登录；登录后发往 steamcommunity.com 的请求都带登录 Cookie（见下面“登录”），
+ * 只有 getbroadcastmpd 在“播放时使用登录账号”关着时按游客发。
  *
  * 接口（2026-10 从美国出口实测，游客都能用）：
  * - 推荐：社区首页“实况直播”标签页的翻页接口 steamcommunity.com/apps/allcontenthome/
@@ -33,7 +34,20 @@
  * - 播放：steamcommunity.com/broadcast/getbroadcastmpd/?steamid=&broadcastid=0&viewertoken=&watchlocation=5
  *   → success=ready 时给出 DASH（url）和 HLS（hls_url，fMP4 分段、音频单独一路，最高 1080p60），
  *   CDN 为 cacheN-<机房>.steamcontent.com，地址不带签名，播放不需要请求头。viewertoken 第一次由
- *   服务器分配，存进 Storage 一直沿用（网页也是这样）。
+ *   服务器分配，存进 Storage 一直沿用（网页也是这样）；带登录请求用的和按游客请求用的分开存，
+ *   按游客发的请求（和它的观看心跳）不带上和账号一起出现过的 viewertoken。
+ *   · 清晰度不分游客和登录（各档都在同一个主列表里）。登录只决定能不能看：missing_subscription
+ *     （要拥有游戏或订阅）、denied（只给好友或受邀请的人）。网页（broadcast_watch.js）请求时总带
+ *     sessionid=g_sessionID（即 sessionid Cookie）；这里登录后带上，被拒绝（HTTP 出错或不是 JSON）时
+ *     去掉它再请求一次，还被拒绝就按游客（guest，不带登录 Cookie）请求，限流和网络错误不重试。
+ *     游客的请求和以前一样。日志记下登录状态、是否带 sessionid 和返回的状态。
+ *   · “播放时使用登录账号”（App.playLogin === false 为关）：getbroadcastmpd 和取主列表的请求标
+ *     play: true（关着时 App 按游客发）；getbroadcastmpd 每次请求前重新读开关和登录，登录了而开关关着时
+ *     另标 guest: true、不带 sessionid，日志写“开关关闭”（等主播开播时改了开关、退出了登录或换了帐号，
+ *     之后的请求、日志、缓存都跟着变）。missing_subscription / denied 的提示说明开关关着，不让已登录的用户去登录；带登录被拒绝、
+ *     按游客重试后的这两种提示说登录可能已过期。取到的地址缓存 30 秒，按登录状态分开存，开关变了、
+ *     退出或换了帐号后不沿用。没登录时开关不改变请求。房间信息、聊天照常带登录；观看心跳跟着
+ *     播放地址：地址是按游客取的（开关关着、登录被拒），心跳也按游客发。
  *   · 只用 HLS：App 的 libmpv 播 DASH 时 ffmpeg 的 dash 解复用器会抢在直播前面请求还没生成的分段
  *     （一直 404），约 30 秒后卡死；播 HLS 主列表没有问题（mpv 默认选最高码率）。
  *     主列表里的各档视频不带音频（音频是单独的 EXT-X-MEDIA），单独给某一档会没有声音，
@@ -71,7 +85,9 @@
  * 登录（按网页代码实现，没有用真实帐号测试过；App.features 含 "login" 的 App 才有，旧版 App 不读 login）：
  * - 登录：Steam 网页登录后 steamcommunity.com 上有 steamLoginSecure（<SteamID64>||<JWT>，HttpOnly）
  *   和 sessionid 两个 Cookie。App 在网页里打开下面 login.url 登录（或手动粘贴 Cookie），把 login.cookieUrl
- *   下的全部 Cookie 写进本源的 Cookie 罐，脚本的请求就都带上登录态；退出登录时 App 删掉这些 Cookie。
+ *   下的全部 Cookie 写进本源的 Cookie 罐，脚本的请求就都带上登录态（标了 play / guest 的除外，见“播放”）；
+ *   退出登录时 App 删掉这些 Cookie。
+ *   Cookie 只发往 steamcommunity.com（罐按主机匹配）：播放用的 HLS 地址、CDN 和交给播放器的请求头不带。
  *   account() 读出当前帐号。
  *   JWT 大约一天过期；网页靠 login.steampowered.com 上的 steamRefresh_steam 刷新，脚本没有实现刷新，
  *   过期后需要重新登录（进直播间时聊天区会提示）。
@@ -109,11 +125,31 @@ const ST_MPD_ERRORS = {
   denied: "主播只允许好友或受邀请的人观看",
 }
 
+// 按帐号判断能不能看的两种：没登录时提示登录，登录了说明是当前帐号不行
+const ST_MPD_GUEST_ERRORS = {
+  missing_subscription: "观看这个直播需要拥有对应的游戏或订阅，请登录拥有它的 Steam 账号",
+  denied: "主播只允许好友或受邀请的人观看，请登录 Steam 账号",
+}
+const ST_MPD_ACCOUNT_ERRORS = {
+  missing_subscription: "当前 Steam 账号没有观看这个直播所需的游戏或订阅（登录过期时请重新登录）",
+  denied: "主播只允许好友或受邀请的人观看，当前 Steam 账号不在其中（登录过期时请重新登录）",
+}
+// 登录了但关了“播放时使用登录账号”（按游客请求）：说明开关，不让已登录的用户去登录
+const ST_MPD_OFF_ERRORS = {
+  missing_subscription: "已关闭「播放时使用登录账号」，游客无法观看这个直播（需要拥有对应的游戏或订阅）",
+  denied: "已关闭「播放时使用登录账号」，游客无法观看这个直播（仅限主播的好友或受邀请的人）",
+}
+// 带登录的请求被拒绝、按游客重试后：Steam 没有按帐号判断，不说“当前帐号”
+const ST_MPD_REJECTED_ERRORS = {
+  missing_subscription: "Steam 拒绝了登录（可能已过期），游客无法观看这个直播（需要拥有对应的游戏或订阅），请重新登录 Steam",
+  denied: "Steam 拒绝了登录（可能已过期），这个直播仅限主播的好友或受邀请的人观看，请重新登录 Steam",
+}
+
 // 聊天：进直播间时补发的之前的聊天条数（只进聊天区）；多久之内重新连上同一个聊天室算重连（不重复发）
 const ST_BACKLOG = 20
 const ST_REJOIN_MS = 90 * 1000
 
-/** App 是否支持接口 v1 之后加的功能（"emotes"、"login"、"hlsFix"、"history"）；旧版 App 没有 App.features */
+/** App 是否支持接口 v1 之后加的功能（"emotes"、"login"、"hlsFix"、"history"、"playLogin"）；旧版 App 没有 App.features */
 function stFeature(name) {
   try {
     return typeof App !== "undefined" && Array.isArray(App.features) && App.features.includes(name)
@@ -201,6 +237,10 @@ async function stMapLimit(items, limit, fn) {
   return out
 }
 
+/**
+ * opts.play：取清晰度、播放地址的请求，“播放时使用登录账号”关着时 App 按游客发；
+ * opts.guest：总按游客发（不带 Cookie 罐里的登录）。旧版 App 忽略这两项
+ */
 async function stRequest(url, opts) {
   opts = opts || {}
   let res
@@ -213,6 +253,8 @@ async function stRequest(url, opts) {
       contentType: opts.contentType,
       headers: Object.assign({}, ST_HEADERS, opts.headers || {}),
       timeout: opts.timeout || 12000,
+      play: opts.play === true,
+      guest: opts.guest === true,
     })
   } catch (e) {
     throw new Error("连接 Steam 失败：" + (e && e.message ? e.message : e))
@@ -235,7 +277,9 @@ async function stJson(url, opts) {
   try {
     return JSON.parse(text)
   } catch (e) {
-    throw new Error("Steam 返回的内容不是 JSON（可能被限制访问了）")
+    const err = new Error("Steam 返回的内容不是 JSON（可能被限制访问了）")
+    err.notJson = true
+    throw err
   }
 }
 
@@ -506,12 +550,73 @@ function stUserSearch(keyword, page) {
 // 播放
 // ---------------------------------------------------------------------------
 
-async function stViewerToken() {
+/**
+ * 观看令牌，按身份分开存：who 是 "guest"（按游客发的请求）或 "login:<SteamID64>"。
+ * 没有时为 "0"（由服务器分配）
+ */
+async function stViewerToken(who) {
   try {
-    const t = await Storage.get("viewerToken")
+    const t = await Storage.get("viewerToken:" + who)
     return t ? String(t) : "0"
   } catch (e) {
     return "0"
+  }
+}
+
+/** 观看心跳的请求：播放地址是按游客取的（没登录、开关关着、登录被拒）时，心跳也按游客发 */
+function stHeartbeatRequest(sid, v) {
+  return {
+    method: "POST",
+    body: { steamid: sid, broadcastid: v.broadcastid, viewertoken: v.viewertoken },
+    contentType: "form",
+    headers: { "Referer": ST_COMMUNITY + "/broadcast/watch/" + sid },
+    guest: v.asGuest === true,
+  }
+}
+
+/** getbroadcastmpd 的参数：登录后和网页一样带 sessionid，游客不带（和以前一样） */
+function stMpdQuery(sid, viewertoken, sessionid) {
+  return Object.assign(
+    { steamid: sid, broadcastid: 0, viewertoken },
+    sessionid ? { sessionid } : {},
+    { watchlocation: 5 },
+  )
+}
+
+/** “播放时使用登录账号”开着（旧版 App 没有这一项，App.playLogin 为 undefined，当作开着） */
+function stPlayLogin() {
+  try {
+    return typeof App === "undefined" || App.playLogin !== false
+  } catch (e) {
+    return true
+  }
+}
+
+/**
+ * getbroadcastmpd 不能看时的提示，要帐号判断的两种按状态说明。state：
+ * "guest" 没登录；"login" 登录了、请求带登录；"off" 登录了、开关关着按游客请求；
+ * "rejected" 登录了、带登录被拒绝后按游客请求
+ */
+function stMpdError(status, state) {
+  if (state === "login" && ST_MPD_ACCOUNT_ERRORS[status]) return ST_MPD_ACCOUNT_ERRORS[status]
+  if (state === "off" && ST_MPD_OFF_ERRORS[status]) return ST_MPD_OFF_ERRORS[status]
+  if (state === "rejected" && ST_MPD_REJECTED_ERRORS[status]) return ST_MPD_REJECTED_ERRORS[status]
+  if (state === "guest" && stFeature("login") && ST_MPD_GUEST_ERRORS[status]) return ST_MPD_GUEST_ERRORS[status]
+  return ST_MPD_ERRORS[status] || ("这个直播现在不能观看（" + (status || "未知状态") + "）")
+}
+
+/** 带登录的 getbroadcastmpd 被拒绝：HTTP 出错或返回的不是 JSON；限流（429）和网络错误不算，不重试 */
+function stMpdRejected(e) {
+  return !!e && (e.notJson === true || (e.status > 0 && e.status !== 429))
+}
+
+/** 登录后 getbroadcastmpd 要带的 sessionid；没登录或拿不到时为空 */
+async function stMpdSessionId(loggedIn) {
+  if (!loggedIn) return ""
+  try {
+    return await stSessionId()
+  } catch (e) {
+    return ""
   }
 }
 
@@ -520,17 +625,75 @@ async function stViewerToken() {
  * 返回 { ready: true, hls, mpd, broadcastid } 或 { ready: false, status }（还在等主播开播）。
  */
 async function stManifest(sid, waitMs) {
+  let loginSid = await stLoginSid().catch(() => "")
+  // 登录了而“播放时使用登录账号”关着（"off"）：请求标 guest，按游客发，不带 sessionid。
+  // 每次请求前重新读开关（等主播开播时用户可能改了它），请求、日志、缓存都按这次读到的
+  const stateNow = () => !loginSid ? "guest" : (stPlayLogin() ? "login" : "off")
+  // 缓存按登录状态分开：关掉开关、退出或换了帐号后不用之前带登录取到的
+  const modeOf = (state) => state === "login" ? "login:" + loginSid : "guest"
+  let state = stateNow()
   const cached = stViewers.get(sid)
-  if (cached && cached.hls && Date.now() - cached.at < 30 * 1000) return Object.assign({ ready: true }, cached)
+  if (cached && cached.hls && cached.mode === modeOf(state) && Date.now() - cached.at < 30 * 1000) {
+    return Object.assign({ ready: true }, cached)
+  }
   const deadline = Date.now() + waitMs
+  // 带登录时的 sessionid：第一次带登录请求时读；带它被拒绝后不再带
+  let loginSession = null
+  // 带登录的请求被拒绝（登录失效之类）后改按游客请求（guest，不带登录 Cookie）
+  let guest = false
+  const url = ST_COMMUNITY + "/broadcast/getbroadcastmpd/"
+  const request = (viewertoken, sessionid) => stJson(url, {
+    query: stMpdQuery(sid, viewertoken, sessionid),
+    play: true,
+    guest: guest || state === "off",
+  })
+  // 这次请求是按谁发的：按游客（没登录、开关关着、登录被拒以后），还是登录的帐号
+  const who = () => (guest || state !== "login") ? "guest" : "login:" + loginSid
   for (;;) {
-    const viewertoken = await stViewerToken()
-    const d = await stJson(ST_COMMUNITY + "/broadcast/getbroadcastmpd/", {
-      query: { steamid: sid, broadcastid: 0, viewertoken, watchlocation: 5 },
-    })
+    // 等主播开播时用户可能退出了登录、换了帐号：每次请求前重新读登录，变了就按新的身份从头来
+    // （不带原来帐号的 sessionid 和观看令牌，原来“登录被拒”的结论也不沿用）
+    const sidNow = await stLoginSid().catch(() => "")
+    if (sidNow !== loginSid) {
+      loginSid = sidNow
+      loginSession = null
+      guest = false
+    }
+    state = stateNow()
+    if (state === "login" && loginSession === null) loginSession = await stMpdSessionId(true)
+    let sessionid = state === "login" && !guest ? loginSession : ""
+    let viewertoken = await stViewerToken(who())
+    let d
+    try {
+      d = await request(viewertoken, sessionid)
+    } catch (e) {
+      if (state !== "login" || guest || !stMpdRejected(e)) throw e
+      let last = e
+      if (sessionid) {
+        // 先只去掉 sessionid（登录 Cookie 照常带）
+        log("getbroadcastmpd 带 sessionid 失败，去掉后重试：" + (e && e.message ? e.message : e))
+        sessionid = loginSession = ""
+        try {
+          d = await request(viewertoken, "")
+        } catch (e2) {
+          if (!stMpdRejected(e2)) throw e2
+          last = e2
+        }
+      }
+      if (!d) {
+        // 旧版 App 不认识 guest（照常带登录），再请求也一样
+        if (!stFeature("playLogin")) throw last
+        log("getbroadcastmpd 带登录失败，按游客重试：" + (last && last.message ? last.message : last))
+        guest = true
+        viewertoken = await stViewerToken(who())
+        d = await request(viewertoken, "")
+      }
+    }
     const status = stStr(d.success)
+    const rejected = guest && state === "login"
+    const label = rejected ? "登录被拒，按游客" : { guest: "游客", login: "已登录", off: "开关关闭" }[state]
+    log("getbroadcastmpd：" + label + (sessionid ? "，带 sessionid" : "") + "，返回 " + (status || "空"))
     if (d.viewertoken && String(d.viewertoken) !== viewertoken) {
-      try { await Storage.set("viewerToken", String(d.viewertoken)) } catch (e) {}
+      try { await Storage.set("viewerToken:" + who(), String(d.viewertoken)) } catch (e) {}
     }
     if (status === "ready") {
       if (!d.hls_url) {
@@ -542,13 +705,15 @@ async function stManifest(sid, waitMs) {
         hls: stStr(d.hls_url),
         mpd: stStr(d.url),
         heartbeat: Number(d.heartbeat_interval) || 30,
+        mode: modeOf(state),
+        asGuest: who() === "guest",
         at: Date.now(),
       }
       stViewers.set(sid, v)
       return Object.assign({ ready: true }, v)
     }
     if (!ST_WAITING.includes(status)) {
-      throw new Error(ST_MPD_ERRORS[status] || ("这个直播现在不能观看（" + (status || "未知状态") + "）"))
+      throw new Error(stMpdError(status, rejected ? "rejected" : state))
     }
     const left = deadline - Date.now()
     if (left < 1500) return { ready: false, status }
@@ -572,7 +737,7 @@ function stVariantLabel(text) {
 
 async function stTopVariantLabel(hls) {
   try {
-    return stVariantLabel(await stText(hls, { timeout: 6000 }))
+    return stVariantLabel(await stText(hls, { timeout: 6000, play: true }))
   } catch (e) {
     return ""
   }
@@ -683,11 +848,11 @@ async function stPollChat(session, first) {
 class SteamLive extends LiveSource {
   key = "steam"
   name = "Steam 直播"
-  version = "1.2.0"
+  version = "1.2.2"
   url = "https://gist.githubusercontent.com/NishinoAkii/7ef617aacd2b81be3a337db6ae33cdaa/raw/steam.live.js"
   apiVersion = 1
   icon = "https://store.steampowered.com/favicon.ico"
-  description = "Steam 社区和商店页的游戏直播：推荐、分类、搜索、HLS 播放、聊天弹幕（游客）"
+  description = "Steam 社区和商店页的游戏直播：推荐、分类、搜索、HLS 播放和聊天弹幕，可选登录"
   domains = [
     "steamcommunity.com",
     "store.steampowered.com",
@@ -709,7 +874,7 @@ class SteamLive extends LiveSource {
     url: "https://steamcommunity.com/login/home/?goto=",
     cookieUrl: "https://steamcommunity.com/",
     cookieNames: ["steamLoginSecure"],
-    tip: "用自己的 Steam 帐号观看（登录 Cookie 只保存在本机）",
+    tip: "用自己的 Steam 账号观看；开启「播放时使用登录账号」时，仅限好友或游戏拥有者的直播按登录的账号判断能否观看。登录 Cookie 只保存在本机",
   }
 
   // ======================== 列表 ========================
@@ -944,6 +1109,14 @@ class SteamLive extends LiveSource {
         input.broadcaster || "", input.history === undefined ? stFeature("history") : !!input.history)
       case "target": return stParseTarget(input)
       case "label": return stVariantLabel(input)
+      case "mpdQuery": return stMpdQuery(input.sid, input.viewertoken, input.sessionid)
+      case "heartbeat": return stHeartbeatRequest(input.sid, input.viewer)
+      // 这个直播间现在存着的观看信息对应的心跳请求（还没取过播放地址时为 null）
+      case "viewerHeartbeat": {
+        const v = stViewers.get(input.sid)
+        return v ? stHeartbeatRequest(input.sid, v) : null
+      }
+      case "mpdError": return stMpdError(input.status, input.state || (input.loggedIn ? "login" : "guest"))
     }
     return null
   }
@@ -1020,12 +1193,7 @@ class SteamLive extends LiveSource {
         const v = stViewers.get(s.sid)
         if (!v || !v.broadcastid || s.ended) return
         try {
-          await stRequest(ST_COMMUNITY + "/broadcast/heartbeat/", {
-            method: "POST",
-            body: { steamid: s.sid, broadcastid: v.broadcastid, viewertoken: v.viewertoken },
-            contentType: "form",
-            headers: { "Referer": ST_COMMUNITY + "/broadcast/watch/" + s.sid },
-          })
+          await stRequest(ST_COMMUNITY + "/broadcast/heartbeat/", stHeartbeatRequest(s.sid, v))
         } catch (e) {
           log("观看心跳失败", e.message)
         }

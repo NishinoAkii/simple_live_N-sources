@@ -18,8 +18,10 @@
  *   api.kuaishouzt.com/rest/zt/live/web/startPlay（POST authorId、pullStreamType=FLV，会验证
  *   Referer）。data.videoPlayRes 是 JSON 字符串，liveAdaptiveManifest[].adaptationSet.representation
  *   里每个清晰度一条 FLV（高清 / 超清 / 蓝光 4M / 蓝光 8M），auth_key 约 30 天有效，播放不需要请求头。
- *   pullStreamType=HLS 会被拒绝（129001），把 .flv 改成 .m3u8 也 403，所以 avPlayerUrls 返回 null
- *   （iOS 画中画改用 mpv）。
+ *   只请求 FLV：把 .flv 改成 .m3u8 会 403，所以 avPlayerUrls 返回 null（iOS 画中画改用 mpv）。
+ *   startPlay 的错误：129004 未开播；129001「失败，请再试一遍」是临时拒绝（短时间请求太多时
+ *   FLV、HLS 都会遇到，过一阵自行恢复），沿用游客令牌隔 1 秒再试一次；380205 付费直播；
+ *   129015 直播间被封禁。
  * - 弹幕：wss://klink-newproduct-ws3.kwaizt.com/ 长连接（快手 zt 直播的 klink 协议）：
  *   帧 = 0xABCD0001 + 头长度 + 负载长度（均为 4 字节大端）+ PacketHeader（protobuf）+ 负载；
  *   负载 = UpstreamPayload / DownstreamPayload（protobuf）经 AES-128-CBC（PKCS#7）加密，
@@ -44,6 +46,13 @@ const AC_MAGIC = [0xab, 0xcd, 0x00, 0x01]
 const AC_SDK = "kwai-acfun-live-link"
 const AC_LINK_VERSION = "2.13.8"
 const AC_KPN = "ACFUN_APP"
+
+// startPlay 的错误码 → 提示
+const AC_PLAY_ERRORS = {
+  129001: "AcFun 暂时拒绝了播放请求（129001），请稍后再试",
+  129015: "该直播间已被封禁（129015）",
+  380205: "这是付费直播，暂不支持观看（380205）",
+}
 
 // getLiveTypeList 不可用时的分类表（2026-10）
 const AC_TYPES = [
@@ -129,7 +138,7 @@ function acAesDecrypt(key, data) {
 class AcFunLive extends LiveSource {
   key = "acfun"
   name = "AcFun 直播"
-  version = "1.0.0"
+  version = "1.0.1"
   url = "https://gist.githubusercontent.com/NishinoAkii/7ef617aacd2b81be3a337db6ae33cdaa/raw/acfun.live.js"
   apiVersion = 1
   icon = "https://cdn.aixifan.com/ico/favicon.ico"
@@ -242,8 +251,9 @@ class AcFunLive extends LiveSource {
   // 返回 { data, vis }；未开播时抛出带 notLive 的错误
   async _startPlay(uid) {
     let lastError = null
+    let relogin = false
     for (let attempt = 0; attempt < 2; attempt++) {
-      const vis = await this._visitor(attempt > 0)
+      const vis = await this._visitor(relogin)
       const url =
         "https://api.kuaishouzt.com/rest/zt/live/web/startPlay?subBiz=mainApp&kpn=ACFUN_APP&kpf=PC_WEB" +
         `&userId=${vis.userId}&did=${encodeURIComponent(vis.did)}&acfun.api.visitor_st=${encodeURIComponent(vis.st)}`
@@ -256,11 +266,16 @@ class AcFunLive extends LiveSource {
         })
       } catch (e) {
         // 游客令牌过期时是 HTTP 401：重新登录再试一次
-        if (attempt === 0 && (e.status === 401 || e.status === 403)) continue
+        if (attempt === 0 && (e.status === 401 || e.status === 403)) {
+          relogin = true
+          continue
+        }
         throw e
       }
       if (b.result === 1 && b.data && b.data.liveId) return { data: b.data, vis }
       lastError = b
+      // 付费、封禁：重试也一样
+      if (b.result === 380205 || b.result === 129015) throw new Error(AC_PLAY_ERRORS[b.result])
       if (attempt === 0) {
         // 未开播时 startPlay 返回 129004「直播已关播」；其他错误先确认是不是没开播，免得白白重新登录
         let live = b.result !== 129004
@@ -274,8 +289,12 @@ class AcFunLive extends LiveSource {
           err.notLive = true
           throw err
         }
+        // 129001 是临时拒绝：沿用令牌，隔 1 秒再试；其他错误重新登录再试
+        relogin = b.result !== 129001
+        if (!relogin) await new Promise((r) => setTimeout(r, 1000))
       }
     }
+    if (AC_PLAY_ERRORS[lastError?.result]) throw new Error(AC_PLAY_ERRORS[lastError.result])
     throw new Error(`获取播放信息失败：${lastError?.error_msg || lastError?.result}`)
   }
 

@@ -21,6 +21,15 @@
 4. 按需实现推荐、分类、搜索、弹幕等函数。未实现的功能不会在 App 中显示。
 5. 用检查工具测试，再在 App 中安装试用。
 
+## 清晰度与登录
+
+- `qualities()` 按画质从高到低排列。默认清晰度为“最高”时，App 选第一项；为“最低”时选最后一项有画面的；为“中等”时选中间一项。同一档的多条线路（CDN）放在 `playUrls()` 返回的 `urls` 中，不要列为多个清晰度。平台只有线路、没有画质档时，可将线路列为清晰度，首选的放在第一项。
+- 只有声音的一档加 `audioOnly: true` 并放在最后，App 自动选择清晰度时跳过这一档。旧版 App 不支持该标记（`App.features` 不含 `"audioOnly"`），此时不要列出这一档。
+- 平台实际提供的清晰度与所选不同时（如需要登录或没有权限），`playUrls()` 另返回 `servedQuality`（实际一档的 `name`）和 `servedNote`（原因）。App 据此更正显示的清晰度，并提示一次原因。
+- 支持登录的直播源，获取清晰度和播放地址的请求加 `play: true`。用户关闭“播放时使用登录账号”后，App 按游客身份发出这些请求。加 `guest: true` 的请求始终按游客身份发出，可用于登录被拒绝后重试。
+- `App.playLogin === false` 表示该开关已关闭。此时如因未使用登录而无法观看或清晰度降低，提示应说明开关已关闭，不要要求已登录的用户登录。
+- 旧版 App 忽略 `play`、`guest`、`servedQuality`、`servedNote`，`App.playLogin` 为 undefined。App 支持的功能见 `App.features`（`"audioOnly"`、`"servedQuality"`、`"playLogin"`）。示例见 `_template.live.js` 和 `sources/steam.live.js`。
+
 ## 查找平台数据
 
 在 Chrome 或 Edge 中打开平台网页，按 F12 打开开发者工具，切换到“网络”面板，勾选“保留日志”和“停用缓存”后刷新页面。

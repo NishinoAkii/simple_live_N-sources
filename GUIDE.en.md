@@ -23,6 +23,15 @@ The comments in these files and the specification are in Chinese.
 4. Implement recommendations, categories, search, danmaku and other functions as needed. Features that are not implemented do not appear in the app.
 5. Test with the check tool, then install the script in the app and try it.
 
+## Qualities and login
+
+- `qualities()` lists qualities from highest to lowest. With the default quality set to "Highest", the app picks the first; with "Lowest", the last one that has video; with "Medium", the middle one. Put several lines (CDNs) of the same quality in the `urls` returned by `playUrls()` instead of listing them as separate qualities. A platform that has only lines and no quality levels may list its lines as qualities, with the preferred one first.
+- Mark a quality that has sound only with `audioOnly: true` and put it last. The app skips it when it picks a quality automatically. Older versions of the app do not support this mark (`App.features` lacks `"audioOnly"`); do not list such a quality for them.
+- When the platform serves a different quality from the one picked (for example because a login or permission is needed), `playUrls()` also returns `servedQuality` (the `name` of the quality actually served) and `servedNote` (the reason). The app then corrects the quality it shows and displays the reason once.
+- In a source that supports logging in, mark the requests that fetch qualities and stream URLs with `play: true`. When the user turns off "Use logged-in account for playback", the app makes these requests as a guest. Requests marked `guest: true` are always made as a guest, for example to retry after the platform rejects the login.
+- `App.playLogin === false` means this switch is off. If the stream then cannot be watched, or a lower quality is served, because the login was not used, say that the switch is off instead of asking a logged-in user to log in.
+- Older versions of the app ignore `play`, `guest`, `servedQuality` and `servedNote`, and `App.playLogin` is undefined there. `App.features` lists what the app supports (`"audioOnly"`, `"servedQuality"`, `"playLogin"`). See `_template.live.js` and `sources/steam.live.js` for examples.
+
 ## Finding a platform's data
 
 Open the platform's website in Chrome or Edge and press F12 to open the developer tools. In the Network panel, select "Preserve log" and "Disable cache", then reload the page.
