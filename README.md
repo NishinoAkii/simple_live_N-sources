@@ -18,7 +18,7 @@
 | AcFun 直播 | 1.0.1 | AcFun 直播（游客）：推荐、分类、搜索、FLV 播放、长连接弹幕 | [acfun.live.js](https://gist.githubusercontent.com/NishinoAkii/7ef617aacd2b81be3a337db6ae33cdaa/raw/acfun.live.js) |
 | 快手直播 | 1.1.0 | 推荐、分类、搜索、播放（含 4K）、弹幕和在线人数（游客轮询手机网页接口，登录后用 WebSocket）、弹幕表情 | [kuaishou.live.js](https://gist.githubusercontent.com/NishinoAkii/7ef617aacd2b81be3a337db6ae33cdaa/raw/kuaishou.live.js) |
 | Steam 直播 | 1.2.2 | Steam 社区和商店页的游戏直播：推荐、分类、搜索、HLS 播放和聊天弹幕，可选登录 | [steam.live.js](https://gist.githubusercontent.com/NishinoAkii/7ef617aacd2b81be3a337db6ae33cdaa/raw/steam.live.js) |
-| 88直播 | 1.3.2 | 体育赛事：联赛分类、比赛列表、多线路切换（含国内线路）；网址失效时自动换镜像 | [zhibo88.live.js](https://gist.githubusercontent.com/NishinoAkii/7ef617aacd2b81be3a337db6ae33cdaa/raw/zhibo88.live.js) |
+| 88直播 | 1.4.0 | 体育赛事：联赛分类、比赛列表、多线路切换（含国内线路）；线路失效时自动换用其他线路，网址失效时自动换镜像 | [zhibo88.live.js](https://gist.githubusercontent.com/NishinoAkii/7ef617aacd2b81be3a337db6ae33cdaa/raw/zhibo88.live.js) |
 <!-- sources:end -->
 
 在 App“直播设置”的“清晰度”中关闭“播放时使用登录账号”后，支持登录的直播源（如 Steam 直播）按游客身份获取清晰度和播放地址。

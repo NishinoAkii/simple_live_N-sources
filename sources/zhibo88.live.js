@@ -13,13 +13,18 @@
  * 1.1.0 之前带了 Referer、用的是播放器默认 UA，浏览器能播而 App 一直重连。
  *
  * 国内线路（play.sportsteam368.com）：选中时读网页里的 encodedStr，按网页播放器的 XXTEA 格式解出 {ts, url}，
- * 不执行网页脚本；被 Cloudflare 拦截、过期、格式变了时分别报错。每条线路只有一个地址，App 出错后
- * 重连的是同一条线路（不会自己换到别的线路），每次都重新请求这个网页容易被限流（403），
- * 所以解出的地址和失败结果都只记 1 分钟。
+ * 不执行网页脚本；被 Cloudflare 拦截、过期、格式变了时分别报错。App 出错后每次重连都重新取地址，
+ * 每次都请求这个网页容易被限流（403），所以解出的地址和失败结果都只记 1 分钟。
  *
  * 同一个直连地址网站常列很多遍（线路T1 十几次，只有 token 的过期时间不同）：按播放器网站 + 地址
  * 主机、路径和参数（签名、过期时间这类参数除外）合并，留过期最晚的 token。线路A1、原声直播1 等单一子列表的 master
  * 和“腾讯超清N”可能是同一路流，要读列表才知道，不合并。
+ *
+ * 网站常挂着放不了的线路（2026-12-01：一场正在踢的比赛，排第一的线路D1 是 404，线路C6 能放），
+ * 脚本只能访问声明过的域名，没法先试播放地址；App 出错后重连的又是同一条线路，重连 8 次就放弃。
+ * 所以每条线路的地址后面附上这场比赛的其他直连线路作备用：App 每次重连换下一个地址，
+ * 选中的线路放不了时一两次重连后换到能放的。国内线路解析不了（被拦截、过期）时直接改用直连线路，
+ * 并告诉 App 实际播的是哪一条（servedQuality）。
  *
  * 比赛结束后网站还会挂着“直播中”好一阵（线路已经 404），App 就一直重连：按开赛时间推算，
  * 超过这个项目一场比赛的正常时长就当已结束。体育电视台（客队写“电视直播”）一直算在播。
@@ -406,18 +411,59 @@ function playableLine(link) {
 // 签名、过期时间之类的参数（小写）：同一路流每次给的不同，去重时不算
 const TOKEN_PARAMS = ["txsecret", "txtime", "wssecret", "wstime", "auth_key", "expires", "expire", "sign", "token", "t"];
 
-/** 直连线路去重用的键：播放器网站 + 地址的主机、路径和参数（去掉签名、过期时间） */
-function lineKey(line) {
-  if (line.playerUrl) return "player " + line.playerUrl;
-  const m = String(line.url || "").match(/^(https?):\/\/([^/?#]+)([^?#]*)(?:\?([^#]*))?/i);
-  if (!m) return "url " + line.url;
+/** 地址的主机、路径和参数（去掉签名、过期时间）：同一路流的几个地址这部分相同 */
+function addressKey(url) {
+  const m = String(url || "").match(/^(https?):\/\/([^/?#]+)([^?#]*)(?:\?([^#]*))?/i);
+  if (!m) return "url " + url;
   const rest = (m[4] || "").split("&").filter((part) => {
     if (!part) return false;
     const i = part.indexOf("=");
     const name = safeDecode((i < 0 ? part : part.slice(0, i)).replace(/\+/g, " "));
     return !TOKEN_PARAMS.includes(name.toLowerCase());
   }).sort().join("&");
-  return line.origin + " " + m[1].toLowerCase() + "://" + m[2].toLowerCase() + m[3] + (rest ? "?" + rest : "");
+  return m[1].toLowerCase() + "://" + m[2].toLowerCase() + m[3] + (rest ? "?" + rest : "");
+}
+
+/** 直连线路去重用的键：播放器网站 + 地址（见 addressKey） */
+function lineKey(line) {
+  if (line.playerUrl) return "player " + line.playerUrl;
+  return line.origin + " " + addressKey(line.url);
+}
+
+/** 一次交给 App 的地址数：选中的线路加备用线路。App 重连 8 次，每次换下一个地址 */
+const MAX_URLS = 8;
+/** 记着多少场比赛的线路 */
+const MAX_ROOMS = 20;
+/** 比赛编号 → 上次读到的直连线路（顺序、名字和线路列表一样），选中的线路放不了时作备用 */
+const roomLines = new Map();
+
+function rememberLines(roomId, direct) {
+  const id = String(roomId);
+  roomLines.delete(id);
+  roomLines.set(id, direct.map((entry) => ({ name: entry.name, url: entry.data.url, origin: entry.data.origin || "" })));
+  while (roomLines.size > MAX_ROOMS) roomLines.delete(roomLines.keys().next().value);
+}
+
+/**
+ * 这场比赛的其他直连线路（没有 line 时为全部）。请求头是按选中的线路给的，所以同一个播放器网站的排前面；
+ * 和 line、和前面的备用线路是同一个地址的不要。hlsOnly：只要 HLS 的（iOS 系统画中画）
+ */
+function backupLines(room, line, hlsOnly) {
+  const lines = roomLines.get(String(room && room.roomId)) || [];
+  const origin = line ? line.origin || "" : null;
+  const seen = new Set(line ? [addressKey(line.url)] : []);
+  const result = [];
+  for (const same of line ? [true, false] : [null]) {
+    for (const backup of lines) {
+      if (same !== null && (backup.origin === origin) !== same) continue;
+      if (hlsOnly && !isHls(backup.url)) continue;
+      const key = addressKey(backup.url);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      result.push(backup);
+    }
+  }
+  return result;
 }
 
 /** token 的过期时间（秒），认不出时为 0：txTime / wsTime 是十六进制，expires / expire 是十进制 */
@@ -510,7 +556,7 @@ async function resolveLine(room, quality) {
   for (const [key, entry] of domesticCache) if (now - entry.at > DOMESTIC_TTL) domesticCache.delete(key);
   const cached = domesticCache.get(line.playerUrl);
   if (cached) {
-    if (cached.error) throw new Error(cached.error);
+    if (cached.error) throw domesticError(cached.error);
     return Object.assign({}, cached.line);
   }
   try {
@@ -520,8 +566,15 @@ async function resolveLine(room, quality) {
   } catch (e) {
     const message = e && e.message ? e.message : String(e);
     domesticCache.set(line.playerUrl, { at: now, error: message });
-    throw new Error(message);
+    throw domesticError(message);
   }
+}
+
+/** 国内线路这一次解析不了（线路本身没问题）：有直连线路时可以改用它们 */
+function domesticError(message) {
+  const error = new Error(message);
+  error.domestic = true;
+  return error;
 }
 
 async function fetchDomestic(playerUrl, room, name) {
@@ -542,21 +595,41 @@ async function fetchDomestic(playerUrl, room, name) {
   return parseDomesticPlayer(html);
 }
 
-function playbackResult(line) {
+/** line 的地址在前，后面是备用线路；请求头按 line 的播放器网站 */
+function playbackResult(line, backups) {
   const headers = browserHeaders(line.origin);
   // 1.1.0 及更早的线路数据里有 referer（App 里还没刷新的线路）
   if (line.referer) headers.referer = line.referer;
-  return { urls: [line.url], headers };
+  const urls = [line.url, ...(backups || []).map((backup) => backup.url)].slice(0, MAX_URLS);
+  return { urls, headers };
+}
+
+/** 选中的线路和备用线路的播放地址。hlsOnly：iOS 系统画中画，选中的线路不是 HLS 时返回 null */
+async function playLine(room, quality, hlsOnly) {
+  let line;
+  try {
+    line = await resolveLine(room, quality);
+  } catch (e) {
+    const backups = e && e.domestic ? backupLines(room, null, hlsOnly) : [];
+    if (!backups.length) throw e;
+    // App 显示“实际播放的是「线路」：原因”，原因里不用再劝用户换线路
+    const result = playbackResult(backups[0], backups.slice(1));
+    result.servedQuality = backups[0].name;
+    result.servedNote = String(e.message || "").replace(/，请(?:稍后重试或)?切换其他线路$|，请重新选择线路$/, "");
+    return result;
+  }
+  if (hlsOnly && !isHls(line.url)) return null;
+  return playbackResult(line, backupLines(room, line, hlsOnly));
 }
 
 class Zhibo88Live extends LiveSource {
   key = "zhibo88";
   name = "88直播";
-  version = "1.3.2";
+  version = "1.4.0";
   url = "https://gist.githubusercontent.com/NishinoAkii/7ef617aacd2b81be3a337db6ae33cdaa/raw/zhibo88.live.js"
   apiVersion = 1;
   icon = "https://www.88zhibo.me/storage/images/6842643ea6465438fefc3e8c8ff84ee5.ico";
-  description = "体育赛事：联赛分类、比赛列表、多线路切换（含国内线路）；网址失效时自动换镜像";
+  description = "体育赛事：联赛分类、比赛列表、多线路切换（含国内线路）；线路失效时自动换用其他线路，网址失效时自动换镜像";
   domains = DOMAINS;
   links = ["(?:88zhibo|88kanqiu|popozhibo)\\.[a-z]{2,12}/live/(\\d+)"];
 
@@ -678,6 +751,7 @@ class Zhibo88Live extends LiveSource {
       byKey.set(key, entry);
       (line.playerUrl ? domestic : direct).push(entry);
     }
+    rememberLines(id, direct);
     // 这是线路列表，不分画质高低。App 按画质设置取第一条（最高）、中间一条（中，默认）或
     // 最后一条（最低）。直连线路排前面，国内线路要多请求一次、还可能被拦，放后面
     const result = [...direct, ...domestic];
@@ -689,13 +763,10 @@ class Zhibo88Live extends LiveSource {
   }
 
   async playUrls(room, quality) {
-    const line = await resolveLine(room, quality);
-    return playbackResult(line);
+    return playLine(room, quality, false);
   }
 
   async avPlayerUrls(room, quality) {
-    const line = await resolveLine(room, quality);
-    if (!isHls(line.url)) return null;
-    return playbackResult(line);
+    return playLine(room, quality, true);
   }
 }
